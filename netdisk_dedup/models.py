@@ -11,6 +11,15 @@ class FileStatus(Enum):
     NAME_CONFLICT = "命名冲突"
 
 
+class UserDecision(Enum):
+    PENDING = "待处理"
+    UPLOAD = "上传"
+    SKIP = "跳过"
+    RENAME = "改名后上传"
+    OVERWRITE = "覆盖建议"
+    MANUAL = "人工处理"
+
+
 @dataclass
 class LocalFile:
     path: Path
@@ -36,6 +45,9 @@ class ScanResult:
     matched_cloud: Optional[CloudRecord] = None
     conflict_cloud: Optional[CloudRecord] = None
     target_cloud_path: Optional[str] = None
+    user_decision: Optional[UserDecision] = None
+    final_cloud_path: Optional[str] = None
+    decision_note: Optional[str] = None
 
 
 @dataclass
