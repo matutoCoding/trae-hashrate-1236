@@ -35,6 +35,7 @@ class ScanResult:
     status: FileStatus
     matched_cloud: Optional[CloudRecord] = None
     conflict_cloud: Optional[CloudRecord] = None
+    target_cloud_path: Optional[str] = None
 
 
 @dataclass

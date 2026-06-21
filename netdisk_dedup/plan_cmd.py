@@ -1,11 +1,11 @@
 import re
 import json
 from pathlib import Path
-from typing import List
+from typing import List, Optional
 import click
 
 from .models import FileStatus, ScanResult, Plan, PlanAction
-from .scan_cmd import build_scan_cache_path, load_scan_results
+from .scan_cmd import build_scan_cache_path, load_scan_results, load_scan_meta
 from .utils import format_size, confirm_action, safe_print
 
 
@@ -17,7 +17,7 @@ def _extract_course_year(name: str, path: str) -> dict:
         info["year"] = year_m.group(1)
     course_patterns = [
         r"(第[一二三四五六七八九十]+学期)",
-        r"((?:高数|英语|计算机|数据结构|算法|操作系统|网络|数据库|线代|概率|物理|化学|数学|软件工程|人工智能|机器学习|深度学习|编译原理|软件工程|离散数学)\w*)",
+        r"((?:高数|英语|计算机|数据结构|算法|操作系统|网络|数据库|线代|概率|物理|化学|数学|软件工程|人工智能|机器学习|深度学习|编译原理|离散数学)\w*)",
     ]
     for pat in course_patterns:
         m = re.search(pat, text)
@@ -43,28 +43,21 @@ def _group_by_course_year(results: List[ScanResult]) -> dict:
 def build_upload_plan(results: List[ScanResult]) -> Plan:
     plan = Plan()
     for r in results:
-        if r.status in (FileStatus.NEED_UPLOAD, FileStatus.NAME_CONFLICT):
+        if r.status == FileStatus.NEED_UPLOAD:
             plan.actions.append(PlanAction(
                 action_type="UPLOAD",
                 description=f"上传 {r.local_file.name} ({format_size(r.local_file.size)})",
                 local_path=str(r.local_file.path),
-                reason=r.status.value + (f" (与网盘同名文件不同: {r.conflict_cloud.path if r.conflict_cloud else ''})" if r.status == FileStatus.NAME_CONFLICT else ""),
+                cloud_path=r.target_cloud_path or "",
+                reason="需要上传",
             ))
-        elif r.status == FileStatus.INSTANT_UPLOAD:
+        elif r.status == FileStatus.NAME_CONFLICT:
             plan.actions.append(PlanAction(
-                action_type="SKIP",
-                description=f"跳过 {r.local_file.name} (可秒传)",
+                action_type="UPLOAD_RENAME",
+                description=f"处理冲突并上传 {r.local_file.name} ({format_size(r.local_file.size)})",
                 local_path=str(r.local_file.path),
-                cloud_path=r.matched_cloud.path if r.matched_cloud else "",
-                reason="网盘已存在完全相同的文件",
-            ))
-        elif r.status == FileStatus.SUSPECTED_DUPLICATE:
-            plan.actions.append(PlanAction(
-                action_type="REVIEW",
-                description=f"人工审核 {r.local_file.name} (疑似重复)",
-                local_path=str(r.local_file.path),
-                cloud_path=r.matched_cloud.path if r.matched_cloud else "",
-                reason="哈希相同但大小不同, 需人工确认",
+                cloud_path=r.target_cloud_path or "",
+                reason=f"命名冲突 (网盘已有同名文件: {r.conflict_cloud.path if r.conflict_cloud else ''})",
             ))
     return plan
 
@@ -105,6 +98,7 @@ def build_reorganize_plan(results: List[ScanResult]) -> Plan:
                 action_type="MOVE_SUGGEST",
                 description=f"  [{r.status.value}] {r.local_file.name}",
                 local_path=str(r.local_file.path),
+                cloud_path=r.target_cloud_path or "",
                 reason=f"建议移动到: {year}/{course}/",
             ))
     return plan
@@ -116,7 +110,18 @@ def _save_script(plan: Plan, output_path: Path, fmt: str) -> None:
         for a in plan.actions:
             if a.action_type == "UPLOAD":
                 lines.append(f"# 上传: {a.description}")
-                lines.append(f"# netdisk upload \"{a.local_path}\"")
+                if a.cloud_path:
+                    lines.append(f"# netdisk upload \"{a.local_path}\" \"{a.cloud_path}\"")
+                else:
+                    lines.append(f"# netdisk upload \"{a.local_path}\"")
+                lines.append("")
+            elif a.action_type == "UPLOAD_RENAME":
+                lines.append(f"# 处理冲突并上传: {a.description}")
+                if a.cloud_path:
+                    lines.append(f"# netdisk upload \"{a.local_path}\" \"{a.cloud_path}\"")
+                else:
+                    lines.append(f"# netdisk upload \"{a.local_path}\"")
+                lines.append(f"#   注意: {a.reason}")
                 lines.append("")
             elif a.action_type == "SUGGEST_DELETE":
                 lines.append(f"# 建议删除: {a.description}")
@@ -137,7 +142,18 @@ def _save_script(plan: Plan, output_path: Path, fmt: str) -> None:
         for a in plan.actions:
             if a.action_type == "UPLOAD":
                 lines.append(f"REM 上传: {a.description}")
-                lines.append(f"REM netdisk upload \"{a.local_path}\"")
+                if a.cloud_path:
+                    lines.append(f"REM netdisk upload \"{a.local_path}\" \"{a.cloud_path}\"")
+                else:
+                    lines.append(f"REM netdisk upload \"{a.local_path}\"")
+                lines.append("")
+            elif a.action_type == "UPLOAD_RENAME":
+                lines.append(f"REM 处理冲突并上传: {a.description}")
+                if a.cloud_path:
+                    lines.append(f"REM netdisk upload \"{a.local_path}\" \"{a.cloud_path}\"")
+                else:
+                    lines.append(f"REM netdisk upload \"{a.local_path}\"")
+                lines.append(f"REM   注意: {a.reason}")
                 lines.append("")
             elif a.action_type == "SUGGEST_DELETE":
                 lines.append(f"REM 建议删除: {a.description}")
@@ -179,13 +195,45 @@ def _save_script(plan: Plan, output_path: Path, fmt: str) -> None:
         output_path.write_text("\n".join(lines), encoding="utf-8")
 
 
+def _dry_run_plan(local_dir: Path, plan_type: str, output_path: Optional[Path], fmt: str, cache_path: Path) -> None:
+    meta = load_scan_meta(cache_path) if cache_path.exists() else {}
+    target_dir = meta.get("target_cloud_dir", "")
+    safe_print("")
+    safe_print("========== 预演模式 (DRY-RUN) ==========", color="yellow")
+    safe_print("  以下操作将被执行但不会落盘:", color="yellow")
+    safe_print("")
+    safe_print(f"  [读取] 扫描缓存:   {cache_path}", color="blue")
+    if target_dir:
+        safe_print(f"  [关联] 目标网盘:   {target_dir}", color="blue")
+    safe_print(f"  [参数] 方案类型:   {plan_type}", color="blue")
+    safe_print(f"  [参数] 输出格式:   {fmt}", color="blue")
+    safe_print("")
+    safe_print("  将生成的方案:", color="cyan")
+    type_desc = {
+        "upload": "待上传清单 (仅包含需要上传和命名冲突的文件)",
+        "delete": "重复文件删除建议 (仅建议, 不自动删除)",
+        "reorganize": "按课程/年份重新归类建议",
+        "all": "全部三类方案",
+    }
+    safe_print(f"    {type_desc.get(plan_type, plan_type)}")
+    if output_path:
+        safe_print(f"  [写入] 输出文件:   {output_path}", color="green")
+    else:
+        default_name = f"plan_{plan_type}.{fmt}"
+        safe_print(f"  [写入] 输出文件:   {Path.cwd() / default_name}", color="green")
+    safe_print("")
+    safe_print("  不会修改、删除或上传任何文件。", color="yellow")
+    safe_print("==========================================", color="yellow")
+
+
 @click.command()
 @click.option("--local", "-l", "local_dir", type=click.Path(exists=True, file_okay=False, path_type=Path), required=True, help="本地目录 (用于定位扫描缓存)")
 @click.option("--type", "-t", "plan_type", type=click.Choice(["upload", "delete", "reorganize", "all"]), default="upload", show_default=True, help="方案类型")
 @click.option("--output", "-o", "output_path", type=click.Path(path_type=Path), help="输出文件路径")
 @click.option("--format", "-f", "fmt", type=click.Choice(["txt", "json", "sh", "bat"]), default="txt", show_default=True, help="输出格式")
 @click.option("--yes", "-y", "assume_yes", is_flag=True, help="跳过交互确认")
-def plan(local_dir: Path, plan_type: str, output_path: Path, fmt: str, assume_yes: bool) -> None:
+@click.option("--dry-run", is_flag=True, help="预演模式: 只显示将生成的方案, 不落盘")
+def plan(local_dir: Path, plan_type: str, output_path: Path, fmt: str, assume_yes: bool, dry_run: bool) -> None:
     """根据扫描结果生成操作方案 (上传/删除建议/重归类)"""
     cache_path = build_scan_cache_path(local_dir)
     if not cache_path.exists():
@@ -193,9 +241,17 @@ def plan(local_dir: Path, plan_type: str, output_path: Path, fmt: str, assume_ye
         safe_print("请先执行 'netdisk-dedup scan' 命令。", color="yellow")
         return
 
+    if dry_run:
+        _dry_run_plan(local_dir, plan_type, output_path, fmt, cache_path)
+        return
+
     safe_print(f"加载扫描结果: {cache_path}", color="blue")
     results = load_scan_results(cache_path)
+    meta = load_scan_meta(cache_path)
+    target_dir = meta.get("target_cloud_dir", "")
     safe_print(f"共 {len(results)} 条记录")
+    if target_dir:
+        safe_print(f"目标网盘: {target_dir}", color="blue")
 
     plans = {}
     if plan_type in ("upload", "all"):
@@ -208,11 +264,16 @@ def plan(local_dir: Path, plan_type: str, output_path: Path, fmt: str, assume_ye
     for pname, p in plans.items():
         safe_print("")
         safe_print(f"========== 方案: {pname} ==========", color="cyan")
+        if not p.actions:
+            safe_print("  (无相关操作)", color="yellow")
         for a in p.actions:
             safe_print(f"  [{a.action_type}] {a.description}")
+            if a.cloud_path and a.action_type in ("UPLOAD", "UPLOAD_RENAME", "MOVE_SUGGEST"):
+                safe_print(f"    -> 网盘: {a.cloud_path}", color="blue")
             if a.reason and a.action_type != "CATEGORY":
                 safe_print(f"    原因: {a.reason}", color="yellow")
-        safe_print(f"  共 {len(p.actions)} 条操作")
+        action_count = len([a for a in p.actions if a.action_type != "CATEGORY"])
+        safe_print(f"  共 {action_count} 条操作")
 
     if not assume_yes:
         if not confirm_action("是否导出方案到文件?", default=True):

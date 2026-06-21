@@ -17,6 +17,8 @@ def format_size(size_bytes: int) -> str:
 
 
 def format_duration(seconds: float) -> str:
+    if seconds <= 0:
+        return "无法估算"
     if seconds < 60:
         return f"{int(seconds)} 秒"
     elif seconds < 3600:
@@ -28,10 +30,10 @@ def format_duration(seconds: float) -> str:
 
 
 def estimate_time(total_size_bytes: int, speed_mbps: float = 150.0) -> float:
-    if speed_mbps <= 0:
-        speed_mbps = 150.0
-    speed_bytes_per_sec = speed_mbps * 1024 * 1024 / 8
-    return total_size_bytes / speed_bytes_per_sec if speed_bytes_per_sec > 0 else 0
+    if speed_mbps <= 0 or total_size_bytes <= 0:
+        return 0.0
+    speed_bytes_per_sec = speed_mbps * 1024 * 1024
+    return total_size_bytes / speed_bytes_per_sec
 
 
 def confirm_action(prompt: str, default: bool = False) -> bool:
